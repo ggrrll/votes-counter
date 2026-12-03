@@ -1,0 +1,4 @@
+# One candidate name per line. Replace these examples with your candidate list.
+Alex Morgan
+Jordan Lee
+Sam Taylor

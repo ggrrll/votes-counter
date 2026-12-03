@@ -1,0 +1,20 @@
+[project]
+name = "polling-station-vote-counter"
+version = "0.1.0"
+description = "A simple desktop vote counter for polling officials"
+requires-python = ">=3.10"
+dependencies = [
+    "nicegui>=2.0.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
