@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ from nicegui import events, ui
 
 PARTIAL_COUNTS_MARKER = "# PARTIAL COUNTS"
 CSV_CHECKSUM_MARKER = "# SHA256"
+DEFAULT_MAX_VOTES_PER_BALLOT = 4
 
 
 def _append_checksum(text: str) -> str:
@@ -61,24 +63,38 @@ def read_candidates(path: Path) -> list[str]:
     return parse_candidates(path.read_text(encoding="utf-8-sig"))
 
 
-def export_counts(counts: dict[str, int]) -> str:
+def export_counts(
+    counts: dict[str, int],
+    ballot_counts: dict[str, int] | None = None,
+) -> str:
     output = StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(("candidate", "counts"))
     writer.writerows(counts.items())
+    if ballot_counts is not None:
+        writer.writerow(("# BALLOT COUNTS",))
+        writer.writerows(ballot_counts.items())
     return _append_checksum(output.getvalue())
 
 
-def export_partial_counts(counts: dict[str, int]) -> str:
+def export_partial_counts(
+    counts: dict[str, int],
+    ballot_counts: dict[str, int] | None = None,
+) -> str:
     output = StringIO(newline="")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow((PARTIAL_COUNTS_MARKER,))
     writer.writerow(("candidate", "counts"))
     writer.writerows(counts.items())
+    if ballot_counts is not None:
+        writer.writerow(("# BALLOT COUNTS",))
+        writer.writerows(ballot_counts.items())
     return _append_checksum(output.getvalue())
 
 
-def parse_partial_counts(text: str) -> dict[str, int]:
+def _parse_partial_counts_data(
+    text: str,
+) -> tuple[dict[str, int], dict[str, int], bool]:
     text = _verify_checksum(text)
     rows = [
         row
@@ -94,51 +110,195 @@ def parse_partial_counts(text: str) -> dict[str, int]:
 
     counts: dict[str, int] = {}
     seen: set[str] = set()
+    ballot_counts: dict[str, int] = {}
+    ballot_metadata_seen = False
+    metadata_rows = False
+    expected_ballot_counts = {
+        "candidate ballots",
+        "white ballots",
+        "invalid ballots",
+    }
     for row in rows[2:]:
+        if row == ["# BALLOT COUNTS"]:
+            if metadata_rows:
+                raise ValueError("The partial count has duplicate ballot totals.")
+            metadata_rows = True
+            ballot_metadata_seen = True
+            continue
         if len(row) != 2:
             raise ValueError(
-                "Each partial count row must have a candidate and count."
-            )
-        candidate = row[0].strip()
-        key = candidate.casefold()
-        if not candidate or key in seen:
-            raise ValueError(
-                "Partial count files must have unique, non-empty candidates."
+                "Each partial count row must have a name and count."
             )
         try:
             count = int(row[1])
         except ValueError as error:
-            raise ValueError(f"Invalid count for {candidate}.") from error
+            raise ValueError(f"Invalid count for {row[0]}.") from error
         if count < 0:
-            raise ValueError(f"The count for {candidate} cannot be negative.")
-        counts[candidate] = count
+            raise ValueError(f"The count for {row[0]} cannot be negative.")
+        name = row[0].strip()
+        if metadata_rows:
+            if name not in expected_ballot_counts or name in ballot_counts:
+                raise ValueError("The partial count has invalid ballot totals.")
+            ballot_counts[name] = count
+            continue
+        key = name.casefold()
+        if not name or key in seen:
+            raise ValueError(
+                "Partial count files must have unique, non-empty candidates."
+            )
+        counts[name] = count
         seen.add(key)
+    if ballot_metadata_seen and set(ballot_counts) != expected_ballot_counts:
+        raise ValueError("The partial count has incomplete ballot totals.")
+    if not counts:
+        raise ValueError(
+            "The partial count file has an invalid header or no candidates."
+        )
+    return counts, ballot_counts, ballot_metadata_seen
+
+
+def parse_partial_counts(text: str) -> dict[str, int]:
+    counts, _, _ = _parse_partial_counts_data(text)
     return counts
 
 
 class VoteSession:
-    def __init__(self, candidates: list[str]) -> None:
+    def __init__(
+        self,
+        candidates: list[str],
+        max_votes_per_ballot: int = DEFAULT_MAX_VOTES_PER_BALLOT,
+        ballot_counts: dict[str, int] | None = None,
+    ) -> None:
+        if max_votes_per_ballot < 1:
+            raise ValueError("The maximum votes per ballot must be positive.")
         self.counts = {name: 0 for name in candidates}
-        self.history: list[str] = []
+        self.history: list[tuple[str, str]] = []
+        self.max_votes_per_ballot = max_votes_per_ballot
+        self.ballots: list[list[str]] = [[]]
+        ballot_counts = ballot_counts or {}
+        self._previous_candidate_ballots = ballot_counts.get(
+            "candidate ballots", 0
+        )
+        self.white_ballots = ballot_counts.get("white ballots", 0)
+        self.invalid_ballots = ballot_counts.get("invalid ballots", 0)
+
+    @property
+    def current_ballot(self) -> list[str]:
+        return self.ballots[-1]
+
+    @property
+    def candidate_ballot_count(self) -> int:
+        return self._previous_candidate_ballots + sum(
+            bool(ballot) for ballot in self.ballots
+        )
+
+    @property
+    def ballot_count(self) -> int:
+        return (
+            self.candidate_ballot_count
+            + self.white_ballots
+            + self.invalid_ballots
+        )
+
+    @property
+    def ballot_counts(self) -> dict[str, int]:
+        return {
+            "candidate ballots": self.candidate_ballot_count,
+            "white ballots": self.white_ballots,
+            "invalid ballots": self.invalid_ballots,
+        }
+
+    @property
+    def last_entry(self) -> tuple[str, str] | None:
+        return self.history[-1] if self.history else None
 
     def add_vote(self, candidate: str) -> None:
+        if len(self.current_ballot) >= self.max_votes_per_ballot:
+            raise ValueError(
+                f"A ballot can contain at most "
+                f"{self.max_votes_per_ballot} votes."
+            )
         self.counts[candidate] += 1
-        self.history.append(candidate)
+        self.history.append(("vote", candidate))
+        self.current_ballot.append(candidate)
 
-    def undo_last_vote(self) -> str | None:
+    def approve_ballot(self, candidates: list[str]) -> None:
+        if not candidates:
+            raise ValueError("A ballot must include at least one candidate.")
+        if (
+            len(self.current_ballot) + len(candidates)
+            > self.max_votes_per_ballot
+        ):
+            raise ValueError(
+                f"A ballot can contain at most "
+                f"{self.max_votes_per_ballot} votes."
+            )
+        unknown = [
+            candidate for candidate in candidates if candidate not in self.counts
+        ]
+        if unknown:
+            raise ValueError(f"Unknown candidate: {unknown[0]}.")
+        for candidate in candidates:
+            self.add_vote(candidate)
+
+    def record_ballot_outcome(self, outcome: str) -> int:
+        if outcome not in {"white", "invalid"}:
+            raise ValueError("Ballot outcome must be white or invalid.")
+        removed_votes = len(self.current_ballot)
+        for candidate in self.current_ballot:
+            self.counts[candidate] -= 1
+            self.history.pop()
+        self.current_ballot.clear()
+        if outcome == "white":
+            self.white_ballots += 1
+        else:
+            self.invalid_ballots += 1
+        self.history.append((outcome, outcome))
+        self.ballots.append([])
+        return removed_votes
+
+    def start_next_ballot(self) -> bool:
+        if not self.current_ballot:
+            return False
+        self.ballots.append([])
+        return True
+
+    def undo_last_entry(self) -> tuple[str, str] | None:
         if not self.history:
             return None
-        candidate = self.history.pop()
-        self.counts[candidate] -= 1
-        return candidate
+        entry = self.history.pop()
+        kind, value = entry
+        if kind == "vote":
+            self.counts[value] -= 1
+            for ballot in reversed(self.ballots):
+                if ballot:
+                    ballot.pop()
+                    break
+        elif kind == "white":
+            self.white_ballots -= 1
+        else:
+            self.invalid_ballots -= 1
+        return entry
+
+    def undo_last_vote(self) -> str | None:
+        if not self.history or self.history[-1][0] != "vote":
+            return None
+        entry = self.undo_last_entry()
+        return entry[1] if entry else None
 
 
 class VoteCounterPage:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        max_votes_per_ballot: int = DEFAULT_MAX_VOTES_PER_BALLOT,
+    ) -> None:
         self.candidates: list[str] = []
-        self.session = VoteSession([])
+        self.max_votes_per_ballot = max_votes_per_ballot
+        self.session = VoteSession([], max_votes_per_ballot)
         self.selected_candidate: str | None = None
-        self.pending_delete: str | None = None
+        self.selected_candidates: list[str] = []
+        self.pending_delete: tuple[str, str] | None = None
+        self.pending_ballot_outcome: str | None = None
 
         ui.add_head_html("""
             <style>
@@ -205,12 +365,15 @@ class VoteCounterPage:
                     "vote-card w-full gap-5 p-6 lg:col-span-3"
                 ):
                     with ui.column().classes("gap-1"):
-                        ui.label("Record a vote").classes(
+                        ui.label("Prepare a ballot").classes(
                             "text-xl font-semibold"
                         )
                         ui.label(
-                            "Start typing a candidate name, then confirm the selection."
+                            "Select all candidates for this ballot, then approve it once."
                         ).classes("text-sm text-slate-500")
+                        self.current_ballot_label = ui.label().classes(
+                            "text-sm font-semibold text-blue-700"
+                        )
                     self.search_input = (
                         ui
                         .input(
@@ -225,7 +388,28 @@ class VoteCounterPage:
                     with ui.card().classes(
                         "w-full gap-3 rounded-xl bg-slate-50 p-4 shadow-none"
                     ):
+                        ui.label("Ballot review").classes(
+                            "text-sm font-semibold text-slate-700"
+                        )
+                        self.ballot_preview = ui.column().classes(
+                            "w-full gap-2"
+                        )
                         self.confirmation = ui.column().classes("w-full gap-3")
+                        with ui.row().classes("w-full flex-wrap gap-2"):
+                            ui.button(
+                                "White ballot",
+                                icon="check_box_outline_blank",
+                                on_click=lambda: self._mark_ballot_outcome(
+                                    "white"
+                                ),
+                            ).props("outline color=primary")
+                            ui.button(
+                                "Invalid ballot",
+                                icon="block",
+                                on_click=lambda: self._mark_ballot_outcome(
+                                    "invalid"
+                                ),
+                            ).props("outline color=negative")
 
                 with ui.card().classes(
                     "vote-card w-full gap-4 p-6 lg:col-span-2"
@@ -248,6 +432,12 @@ class VoteCounterPage:
                     self.total_label = ui.label("0 votes").classes(
                         "text-3xl font-bold text-blue-700"
                     )
+                    self.ballot_total_label = ui.label("0 ballots").classes(
+                        "text-sm font-semibold text-slate-600"
+                    )
+                    self.ballot_outcomes_label = ui.label(
+                        "White: 0 · Invalid: 0"
+                    ).classes("text-sm text-slate-600")
                     self.tally = ui.column().classes("w-full gap-2")
                     ui.separator()
                     ui.button(
@@ -271,8 +461,25 @@ class VoteCounterPage:
                     "flat"
                 )
                 ui.button(
-                    "Delete vote",
+                    "Delete entry",
                     on_click=self._confirm_delete_last,
+                ).props("unelevated color=negative")
+
+        with (
+            ui.dialog() as self.ballot_outcome_dialog,
+            ui.card().classes("w-96 max-w-full p-5"),
+        ):
+            ui.label("Discard ballot selections?").classes(
+                "text-lg font-semibold"
+            )
+            self.ballot_outcome_prompt = ui.label().classes("text-slate-700")
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button(
+                    "Cancel", on_click=self.ballot_outcome_dialog.close
+                ).props("flat")
+                ui.button(
+                    "Mark ballot",
+                    on_click=self._confirm_ballot_outcome,
                 ).props("unelevated color=negative")
 
         with (
@@ -298,7 +505,7 @@ class VoteCounterPage:
 
         self._load_initial_candidates()
         self._render_suggestions()
-        self._render_confirmation()
+        self._render_ballot_review()
         self._render_tally()
 
     async def _handle_upload(self, event: events.UploadEventArguments) -> None:
@@ -311,7 +518,7 @@ class VoteCounterPage:
             )
             return
 
-        if sum(self.session.counts.values()):
+        if sum(self.session.counts.values()) or self.session.ballot_count:
             with ui.dialog() as confirm_dialog, ui.card().classes("p-5"):
                 ui.label(
                     "Loading a new list will clear the current session totals."
@@ -340,13 +547,16 @@ class VoteCounterPage:
         if dialog:
             dialog.close()
         self.candidates = candidates
-        self.session = VoteSession(candidates)
+        self.session = VoteSession(
+            candidates, self.max_votes_per_ballot
+        )
         self.partial_warning.set_visibility(False)
         self.selected_candidate = None
+        self.selected_candidates = []
         self.pending_delete = None
         self.search_input.set_value("")
         self._render_suggestions()
-        self._render_confirmation()
+        self._render_ballot_review()
         self._render_tally()
         self.status_label.set_text(
             f"Loaded {len(candidates)} candidates from {source_name}."
@@ -357,14 +567,16 @@ class VoteCounterPage:
     ) -> None:
         try:
             text = (await event.file.read()).decode("utf-8-sig")
-            counts = parse_partial_counts(text)
+            counts, ballot_counts, has_ballot_metadata = (
+                _parse_partial_counts_data(text)
+            )
         except (UnicodeError, ValueError) as error:
             message = f"Could not resume partial count: {error}"
             self.status_label.set_text(message)
             ui.notify(message, type="negative")
             return
 
-        if sum(self.session.counts.values()):
+        if sum(self.session.counts.values()) or self.session.ballot_count:
             with ui.dialog() as confirm_dialog, ui.card().classes("p-5"):
                 ui.label(
                     "Resuming this file will replace the current session totals."
@@ -376,35 +588,55 @@ class VoteCounterPage:
                     ui.button(
                         "Resume count",
                         on_click=lambda: self._replace_partial_counts(
-                            counts, event.file.name, confirm_dialog
+                            counts,
+                            ballot_counts,
+                            has_ballot_metadata,
+                            event.file.name,
+                            confirm_dialog,
                         ),
                     ).props("unelevated color=primary")
             confirm_dialog.open()
             return
 
-        self._replace_partial_counts(counts, event.file.name)
+        self._replace_partial_counts(
+            counts,
+            ballot_counts,
+            has_ballot_metadata,
+            event.file.name,
+        )
 
     def _replace_partial_counts(
         self,
         counts: dict[str, int],
+        ballot_counts: dict[str, int],
+        has_ballot_metadata: bool,
         source_name: str,
         dialog: ui.dialog | None = None,
     ) -> None:
         if dialog:
             dialog.close()
         self.candidates = list(counts)
-        self.session = VoteSession(self.candidates)
+        self.session = VoteSession(
+            self.candidates, self.max_votes_per_ballot, ballot_counts
+        )
         self.session.counts.update(counts)
         self.selected_candidate = None
+        self.selected_candidates = []
         self.pending_delete = None
         self.search_input.set_value("")
+        ballot_notice = (
+            "ballot totals were restored."
+            if has_ballot_metadata
+            else "this file does not include ballot totals."
+        )
         self.partial_warning.set_text(
             f"WARNING: Resumed partial counts from {source_name}. "
-            "Previously recorded votes cannot be individually undone."
+            "Previously recorded votes cannot be individually undone, and "
+            f"{ballot_notice}"
         )
         self.partial_warning.set_visibility(True)
         self._render_suggestions()
-        self._render_confirmation()
+        self._render_ballot_review()
         self._render_tally()
         total = sum(counts.values())
         self.status_label.set_text(
@@ -420,7 +652,9 @@ class VoteCounterPage:
         except (OSError, UnicodeError, ValueError) as error:
             self.status_label.set_text(f"Could not load {path.name}: {error}")
             return
-        self.session = VoteSession(self.candidates)
+        self.session = VoteSession(
+            self.candidates, self.max_votes_per_ballot
+        )
 
     def _update_matches(self, event: events.ValueChangeEventArguments) -> None:
         query = (event.value or "").strip().casefold()
@@ -441,7 +675,7 @@ class VoteCounterPage:
         elif self.selected_candidate not in matches:
             self.selected_candidate = matches[0] if len(matches) == 1 else None
         self._render_suggestions(matches)
-        self._render_confirmation()
+        self._render_ballot_review()
 
     def _render_suggestions(self, matches: list[str] | None = None) -> None:
         query = (self.search_input.value or "").strip().casefold()
@@ -482,52 +716,170 @@ class VoteCounterPage:
                     ).props("outline").classes("rounded-lg")
 
     def _select_candidate(self, candidate: str) -> None:
-        self.selected_candidate = candidate
-        self._render_confirmation()
-
-    def _render_confirmation(self) -> None:
-        self.confirmation.clear()
-        with self.confirmation:
-            if self.selected_candidate is None:
-                ui.label("Select a candidate to confirm their vote.").classes(
-                    "text-sm text-slate-500"
-                )
-                return
-            ui.label("Confirm this vote").classes("text-sm text-slate-500")
-            ui.label(self.selected_candidate).classes("text-xl font-semibold")
-            with ui.row().classes("w-full justify-end gap-2"):
-                ui.button("No · Esc", on_click=self._cancel_selection).props(
-                    "flat"
-                )
-                ui.button(
-                    "Yes · Enter",
-                    icon="check",
-                    on_click=self._record_vote,
-                ).props("unelevated color=positive")
-
-    def _record_vote(self) -> None:
-        if not self.selected_candidate:
+        if (
+            len(self.session.current_ballot) + len(self.selected_candidates)
+            >= self.max_votes_per_ballot
+        ):
+            self.status_label.set_text(
+                "Ballot limit reached. Approve this ballot to continue."
+            )
             return
-        candidate = self.selected_candidate
-        self.session.add_vote(candidate)
+        self.selected_candidates.append(candidate)
         self.selected_candidate = None
         self.search_input.set_value("")
         self._render_suggestions()
-        self._render_confirmation()
+        self._render_ballot_review()
         self._render_tally()
-        self.status_label.set_text(f"Vote recorded for {candidate}.")
+
+    def _render_ballot_review(self) -> None:
+        self.ballot_preview.clear()
+        with self.ballot_preview:
+            if not self.selected_candidates and self.selected_candidate is None:
+                ui.label("No candidates selected yet.").classes(
+                    "text-sm text-slate-500"
+                )
+            for index, candidate in enumerate(self.selected_candidates):
+                with ui.row().classes(
+                    "w-full items-center justify-between rounded-lg bg-white px-3 py-2"
+                ):
+                    ui.label(candidate).classes("font-medium")
+                    ui.button(
+                        icon="close",
+                        on_click=lambda i=index: self._remove_selected_candidate(i),
+                    ).props("flat round dense").tooltip("Remove candidate")
+            if self.selected_candidate:
+                with ui.row().classes(
+                    "w-full items-center justify-between rounded-lg border border-dashed border-blue-300 px-3 py-2"
+                ):
+                    ui.label(self.selected_candidate).classes(
+                        "font-medium text-blue-700"
+                    )
+                    ui.button(
+                        "Add",
+                        icon="add",
+                        on_click=self._add_selected_candidate,
+                    ).props("outline dense")
+
+        self.confirmation.clear()
+        with self.confirmation:
+            total_selected = (
+                len(self.session.current_ballot) + len(self.selected_candidates)
+            )
+            if total_selected >= self.max_votes_per_ballot:
+                ui.label(
+                    "Ballot limit reached. Approve this ballot to continue."
+                ).classes("text-sm font-semibold text-amber-700")
+            if self.selected_candidates:
+                with ui.row().classes("w-full justify-end gap-2"):
+                    ui.button(
+                        "Clear ballot · Esc",
+                        on_click=self._cancel_selection,
+                    ).props("flat")
+                    ui.button(
+                        "Approve ballot",
+                        icon="check",
+                        on_click=self._record_vote,
+                    ).props("unelevated color=positive")
+
+    def _add_selected_candidate(self) -> None:
+        candidate = self.selected_candidate
+        if candidate is None:
+            return
+        if (
+            len(self.session.current_ballot) + len(self.selected_candidates)
+            >= self.max_votes_per_ballot
+        ):
+            self.status_label.set_text(
+                "Ballot limit reached. Approve this ballot to continue."
+            )
+            return
+        self.selected_candidates.append(candidate)
+        self.selected_candidate = None
+        self.search_input.set_value("")
+        self._render_suggestions()
+        self._render_ballot_review()
+        self._render_tally()
+
+    def _remove_selected_candidate(self, index: int) -> None:
+        self.selected_candidates.pop(index)
+        self._render_ballot_review()
+        self._render_tally()
+
+    def _record_vote(self) -> None:
+        if not self.selected_candidates:
+            return
+        candidates = self.selected_candidates.copy()
+        try:
+            self.session.approve_ballot(candidates)
+        except ValueError as error:
+            self.status_label.set_text(str(error))
+            return
+        self.session.start_next_ballot()
+        self.selected_candidates.clear()
+        self.selected_candidate = None
+        self.search_input.set_value("")
+        self._render_suggestions()
+        self._render_ballot_review()
+        self._render_tally()
+        self.status_label.set_text(
+            f"Approved ballot with {len(candidates)} "
+            f"{'vote' if len(candidates) == 1 else 'votes'}."
+        )
+
+    def _mark_ballot_outcome(self, outcome: str) -> None:
+        if outcome not in {"white", "invalid"}:
+            raise ValueError("Ballot outcome must be white or invalid.")
+        if self.selected_candidates or self.selected_candidate:
+            self.pending_ballot_outcome = outcome
+            count = len(self.selected_candidates) + bool(self.selected_candidate)
+            self.ballot_outcome_prompt.set_text(
+                f"Marking this ballot {outcome} will discard "
+                f"{count} selected candidate "
+                f"{'vote' if count == 1 else 'votes'}."
+            )
+            self.ballot_outcome_dialog.open()
+            return
+        self._record_ballot_outcome(outcome)
+
+    def _confirm_ballot_outcome(self) -> None:
+        self.ballot_outcome_dialog.close()
+        outcome = self.pending_ballot_outcome
+        self.pending_ballot_outcome = None
+        if outcome:
+            self._record_ballot_outcome(outcome)
+
+    def _record_ballot_outcome(self, outcome: str) -> None:
+        discarded_selections = len(self.selected_candidates) + bool(
+            self.selected_candidate
+        )
+        self.session.record_ballot_outcome(outcome)
+        self.selected_candidates.clear()
+        self.selected_candidate = None
+        self.search_input.set_value("")
+        self._render_suggestions()
+        self._render_ballot_review()
+        self._render_tally()
+        message = f"Recorded a {outcome} ballot."
+        if discarded_selections:
+            message += f" Discarded {discarded_selections} unapproved selections."
+        self.status_label.set_text(message)
 
     def _cancel_selection(self) -> None:
         self.selected_candidate = None
+        self.selected_candidates.clear()
         self.search_input.set_value("")
         self._render_suggestions()
-        self._render_confirmation()
+        self._render_ballot_review()
+        self._render_tally()
 
     def _on_key(self, event: events.KeyEventArguments) -> None:
         if event.action != events.KeyboardAction.keydown:
             return
         if event.key == events.KeyboardKey.enter:
-            self._record_vote()
+            if self.selected_candidate:
+                self._add_selected_candidate()
+            elif not (self.search_input.value or "").strip():
+                self._record_vote()
         elif event.key == events.KeyboardKey.escape:
             self._cancel_selection()
 
@@ -535,6 +887,19 @@ class VoteCounterPage:
         total = sum(self.session.counts.values())
         self.total_label.set_text(
             f"{total} {'vote' if total == 1 else 'votes'}"
+        )
+        ballot_count = self.session.ballot_count
+        self.ballot_total_label.set_text(
+            f"{ballot_count} {'ballot' if ballot_count == 1 else 'ballots'}"
+        )
+        self.ballot_outcomes_label.set_text(
+            f"White: {self.session.white_ballots} · "
+            f"Invalid: {self.session.invalid_ballots}"
+        )
+        self.current_ballot_label.set_text(
+            f"Selected for ballot: "
+            f"{len(self.selected_candidates) + len(self.session.current_ballot)} / "
+            f"{self.max_votes_per_ballot} votes"
         )
         self.tally.clear()
         with self.tally:
@@ -559,35 +924,44 @@ class VoteCounterPage:
                     )
 
     def _ask_delete_last(self) -> None:
-        if not self.session.history:
-            self.status_label.set_text("There is no previous vote to delete.")
+        entry = self.session.last_entry
+        if entry is None:
+            self.status_label.set_text("There is no previous entry to delete.")
             return
-        self.pending_delete = self.session.history[-1]
+        self.pending_delete = entry
+        kind, value = entry
+        description = (
+            f"vote for {value}" if kind == "vote" else f"{value} ballot"
+        )
         self.delete_prompt.set_text(
-            f"Are you sure you want to delete last vote? {self.pending_delete}"
+            f"Are you sure you want to delete last {description}?"
         )
         self.delete_dialog.open()
 
     def _confirm_delete_last(self) -> None:
         self.delete_dialog.close()
-        if not self.pending_delete or not self.session.history:
+        if self.pending_delete is None:
             return
-        if self.session.history[-1] != self.pending_delete:
+        if self.session.last_entry != self.pending_delete:
+            self.pending_delete = None
             return
-        candidate = self.session.undo_last_vote()
+        kind, value = self.session.undo_last_entry() or ("", "")
         self.pending_delete = None
-        if candidate:
+        if kind:
             self._render_tally()
-            self.status_label.set_text(
-                f"Last vote for {candidate} was deleted."
-            )
+            if kind == "vote":
+                self.status_label.set_text(f"Last vote for {value} was deleted.")
+            else:
+                self.status_label.set_text(f"Last {value} ballot was deleted.")
 
     def _export_csv(self) -> None:
         self._export_final_csv()
 
     def _export_final_csv(self) -> None:
         self.finish_dialog.close()
-        content = export_counts(self.session.counts).encode("utf-8")
+        content = export_counts(
+            self.session.counts, self.session.ballot_counts
+        ).encode("utf-8")
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         ui.download(
             content,
@@ -597,7 +971,9 @@ class VoteCounterPage:
 
     def _export_partial_csv(self) -> None:
         self.finish_dialog.close()
-        content = export_partial_counts(self.session.counts).encode("utf-8")
+        content = export_partial_counts(
+            self.session.counts, self.session.ballot_counts
+        ).encode("utf-8")
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         ui.download(
             content,
@@ -606,13 +982,29 @@ class VoteCounterPage:
         )
 
 
-def index() -> None:
-    VoteCounterPage()
+def index(
+    max_votes_per_ballot: int = DEFAULT_MAX_VOTES_PER_BALLOT,
+) -> None:
+    VoteCounterPage(max_votes_per_ballot)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Polling station vote counter")
+    parser.add_argument(
+        "--max-votes-per-ballot",
+        type=int,
+        default=DEFAULT_MAX_VOTES_PER_BALLOT,
+        metavar="N",
+        help=(
+            "maximum number of votes allowed on each ballot "
+            f"(default: {DEFAULT_MAX_VOTES_PER_BALLOT})"
+        ),
+    )
+    args = parser.parse_args()
+    if args.max_votes_per_ballot < 1:
+        parser.error("--max-votes-per-ballot must be a positive integer")
     ui.run(
-        index,
+        lambda: index(args.max_votes_per_ballot),
         title="Polling Station Vote Counter",
         host="127.0.0.1",
         port=8080,

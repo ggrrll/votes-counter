@@ -26,19 +26,35 @@ Open the local address printed in the terminal (by default
 Blank lines, lines starting with `#`, and duplicate names (ignoring
 capitalization) are skipped.
 
+The maximum number of votes recorded on one ballot defaults to four. Change it
+when starting the app with `--max-votes-per-ballot`:
+
+```sh
+uv run python main.py --max-votes-per-ballot 3
+```
+
 ## Use
 
 - Type a candidate's name to filter the list; click a suggestion or a name in
-  the live tally to select that candidate.
-- Click **Yes — record vote** or press **Enter** to record a vote.
-- Click **No / Cancel** or press **Esc** to clear the current selection.
+  the live tally to add that candidate to the ballot. The **Ballot review**
+  panel shows selected candidates and lets you remove them before approval.
+- Click **Approve ballot** once all candidates are selected. This records the
+  whole ballot and starts the next one. Press **Enter** to add an exact-name
+  match to the ballot, or to approve when the search field is empty. Press
+  **Esc** to clear the ballot selections.
+- A ballot can contain up to the configured number of votes. The live count
+  shows candidate votes, all ballots, and separate white/invalid ballot totals.
+- **White ballot** and **Invalid ballot** record those ballot outcomes without
+  candidate votes. If candidates are selected, confirming either outcome
+  discards those unapproved selections before marking the ballot.
 - **Delete previous entry…** asks for confirmation before undoing the most
-  recently recorded vote.
+  recently recorded vote or ballot outcome.
 - **Export CSV** downloads the current tally with the columns `candidate` and
-  `counts`, followed by a SHA-256 checksum row.
+  `counts`, ballot totals, and a SHA-256 checksum row.
 - **Finish count** asks whether the tally is finalized. A partial export is
   marked `# PARTIAL COUNTS`; use **Resume partial count** to restore its totals.
   The checksum is verified when a partial count is loaded, and missing or
   modified checksums are rejected. Resumed files preserve candidate totals but
-  not the individual vote history. A warning is shown after a partial count
-  loads successfully.
+  not the individual vote history. New partial exports also preserve ballot
+  totals; older partial files without ballot totals are identified with a
+  warning after loading.
