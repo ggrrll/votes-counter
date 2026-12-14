@@ -1,6 +1,9 @@
 name: Build packages
 
 on:
+  push:
+    tags:
+      - "**"
   workflow_dispatch:
 
 permissions:
