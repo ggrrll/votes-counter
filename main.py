@@ -4,11 +4,12 @@ import argparse
 import csv
 import hashlib
 import hmac
+import multiprocessing
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
 
-from nicegui import events, ui
+from nicegui import events, native, ui
 
 PARTIAL_COUNTS_MARKER = "# PARTIAL COUNTS"
 CSV_CHECKSUM_MARKER = "# SHA256"
@@ -1128,10 +1129,12 @@ def main() -> None:
         lambda: index(args.max_votes_per_ballot),
         title="Polling Station Vote Counter",
         host="127.0.0.1",
-        port=8080,
+        port=native.find_open_port(),
+        show=True,
         reload=False,
     )
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

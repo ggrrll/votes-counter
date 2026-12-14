@@ -1,0 +1,105 @@
+name: Build packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-latest
+          - platform: debian12-amd64
+            runner: ubuntu-22.04
+          - platform: windows-x64
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - name: Install dependencies
+        run: uv sync --frozen --group dev
+      - name: Build executable (Unix)
+        if: runner.os != 'Windows'
+        run: >-
+          uv run nicegui-pack --name votes-counter --onefile --clean
+          --noconfirm --add-data "candidates.txt:." main.py
+      - name: Build executable (Windows)
+        if: runner.os == 'Windows'
+        run: >-
+          uv run nicegui-pack --name votes-counter --onefile --clean
+          --noconfirm --add-data "candidates.txt;." main.py
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "Polling Station Vote Counter"
+          cp dist/votes-counter "Polling Station Vote Counter/votes-counter"
+          cat > "Polling Station Vote Counter/Start Vote Counter.command" <<'EOF'
+          #!/bin/sh
+          APP_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+          exec "$APP_DIR/votes-counter"
+          EOF
+          chmod +x "Polling Station Vote Counter/Start Vote Counter.command"
+          ditto -c -k --sequesterRsrc --keepParent "Polling Station Vote Counter" votes-counter-macos-arm64.zip
+      - name: Package Debian app
+        if: runner.os == 'Linux'
+        run: |
+          VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          mkdir -p package/DEBIAN package/usr/bin package/usr/share/applications
+          install -m 755 dist/votes-counter package/usr/bin/votes-counter
+          cat > package/DEBIAN/control <<EOF
+          Package: votes-counter
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: xdg-utils
+          Maintainer: Votes Counter contributors
+          Description: Desktop polling-station vote counter
+           Locally hosted ballot counting interface with CSV export.
+          EOF
+          cat > package/usr/share/applications/votes-counter.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Polling Station Vote Counter
+          Comment=Count ballots in a local browser
+          Exec=votes-counter
+          Terminal=true
+          Categories=Office;
+          EOF
+          dpkg-deb --build --root-owner-group package "votes-counter_${VERSION}_amd64.deb"
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path dist/votes-counter.exe -DestinationPath votes-counter-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: |
+            votes-counter-macos-arm64.zip
+            votes-counter_*_amd64.deb
+            votes-counter-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

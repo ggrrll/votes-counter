@@ -13,7 +13,7 @@ save it as a partial count before closing.
 
 ## Run
 
-1. Edit `tests/test_candidate.txt`, putting one candidate name on each line.
+1. Edit `candidates.txt`, putting one candidate name on each line.
 2. Set up the project environment and start the app:
 
    ```sh
@@ -21,8 +21,8 @@ save it as a partial count before closing.
    uv run python main.py
    ```
 
-Open the local address printed in the terminal (by default
-`http://127.0.0.1:8080`). Load a UTF-8 text file using **Load candidate list**.
+The app opens in your default browser on an available local port. Load a
+UTF-8 text file using **Load candidate list**.
 Blank lines, lines starting with `#`, and duplicate names (ignoring
 capitalization) are skipped.
 
@@ -32,6 +32,28 @@ when starting the app with `--max-votes-per-ballot`:
 ```sh
 uv run python main.py --max-votes-per-ballot 3
 ```
+
+## Packages
+
+Tagged releases build downloadable packages for macOS (Apple silicon), Debian
+12 or newer (amd64), and Windows (x64). The macOS zip includes a launcher to
+open the app in your default browser; the Debian package adds an
+application-menu entry.
+These packages include the Python runtime and app dependencies, but require a
+modern web browser to display the interface. Packages are not code-signed or
+notarized, so macOS or Windows may show a security warning when they are first
+opened.
+
+To build a standalone executable for your current platform:
+
+```sh
+uv sync --group dev
+uv run nicegui-pack --name votes-counter --onefile --clean --noconfirm \
+  --add-data "candidates.txt:." main.py
+```
+
+On Windows, use `--add-data "candidates.txt;."` instead; PyInstaller uses a
+semicolon as the data separator there.
 
 ## Use
 
