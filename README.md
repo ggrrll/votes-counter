@@ -1,3 +1,5 @@
+[![Build packages](https://github.com/ggrrll/votes-counter/actions/workflows/package.yml/badge.svg)](https://github.com/ggrrll/votes-counter/actions/workflows/package.yml)
+
 # Polling Station Vote Counter
 
 A simple browser-based vote counter built with Python and NiceGUI. The live
