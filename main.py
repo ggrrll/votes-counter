@@ -121,7 +121,9 @@ def _parse_partial_counts_data(
     for row in rows[2:]:
         if row == ["# BALLOT COUNTS"]:
             if metadata_rows:
-                raise ValueError("The partial count has duplicate ballot totals.")
+                raise ValueError(
+                    "The partial count has duplicate ballot totals."
+                )
             metadata_rows = True
             ballot_metadata_seen = True
             continue
@@ -175,6 +177,7 @@ class VoteSession:
         self.history: list[tuple[str, str]] = []
         self.max_votes_per_ballot = max_votes_per_ballot
         self.ballots: list[list[str]] = [[]]
+        self._ballot_history: list[list[tuple[str, str]]] = [[]]
         ballot_counts = ballot_counts or {}
         self._previous_candidate_ballots = ballot_counts.get(
             "candidate ballots", 0
@@ -185,6 +188,13 @@ class VoteSession:
     @property
     def current_ballot(self) -> list[str]:
         return self.ballots[-1]
+
+    @property
+    def previous_ballot(self) -> list[str] | None:
+        return next(
+            (ballot for ballot in reversed(self.ballots[:-1]) if ballot),
+            None,
+        )
 
     @property
     def candidate_ballot_count(self) -> int:
@@ -219,8 +229,10 @@ class VoteSession:
                 f"{self.max_votes_per_ballot} votes."
             )
         self.counts[candidate] += 1
-        self.history.append(("vote", candidate))
+        entry = ("vote", candidate)
+        self.history.append(entry)
         self.current_ballot.append(candidate)
+        self._ballot_history[-1].append(entry)
 
     def approve_ballot(self, candidates: list[str]) -> None:
         if not candidates:
@@ -234,7 +246,9 @@ class VoteSession:
                 f"{self.max_votes_per_ballot} votes."
             )
         unknown = [
-            candidate for candidate in candidates if candidate not in self.counts
+            candidate
+            for candidate in candidates
+            if candidate not in self.counts
         ]
         if unknown:
             raise ValueError(f"Unknown candidate: {unknown[0]}.")
@@ -249,19 +263,43 @@ class VoteSession:
             self.counts[candidate] -= 1
             self.history.pop()
         self.current_ballot.clear()
+        self._ballot_history[-1].clear()
         if outcome == "white":
             self.white_ballots += 1
         else:
             self.invalid_ballots += 1
         self.history.append((outcome, outcome))
         self.ballots.append([])
+        self._ballot_history.append([])
         return removed_votes
 
     def start_next_ballot(self) -> bool:
         if not self.current_ballot:
             return False
         self.ballots.append([])
+        self._ballot_history.append([])
         return True
+
+    def remove_previous_ballot(self) -> list[str] | None:
+        for ballot_index in range(len(self.ballots) - 2, -1, -1):
+            ballot = self.ballots[ballot_index]
+            if not ballot:
+                continue
+            removed_candidates = ballot.copy()
+            removed_entries = {
+                id(entry) for entry in self._ballot_history[ballot_index]
+            }
+            for candidate in removed_candidates:
+                self.counts[candidate] -= 1
+            self.history = [
+                entry
+                for entry in self.history
+                if id(entry) not in removed_entries
+            ]
+            ballot.clear()
+            self._ballot_history[ballot_index].clear()
+            return removed_candidates
+        return None
 
     def undo_last_entry(self) -> tuple[str, str] | None:
         if not self.history:
@@ -270,9 +308,10 @@ class VoteSession:
         kind, value = entry
         if kind == "vote":
             self.counts[value] -= 1
-            for ballot in reversed(self.ballots):
-                if ballot:
-                    ballot.pop()
+            for ballot_index in range(len(self.ballots) - 1, -1, -1):
+                if self.ballots[ballot_index]:
+                    self.ballots[ballot_index].pop()
+                    self._ballot_history[ballot_index].pop()
                     break
         elif kind == "white":
             self.white_ballots -= 1
@@ -411,6 +450,24 @@ class VoteCounterPage:
                                 ),
                             ).props("outline color=negative")
 
+                    ui.separator()
+                    ui.label("Previous ballot").classes(
+                        "text-sm font-semibold text-slate-700"
+                    )
+                    self.previous_ballot_preview = ui.column().classes(
+                        "w-full gap-2"
+                    )
+                    self.remove_previous_ballot_button = (
+                        ui
+                        .button(
+                            "Remove previous ballot",
+                            icon="delete",
+                            on_click=self._ask_remove_previous_ballot,
+                        )
+                        .props("flat color=negative")
+                        .classes("self-start")
+                    )
+
                 with ui.card().classes(
                     "vote-card w-full gap-4 p-6 lg:col-span-2"
                 ):
@@ -483,6 +540,23 @@ class VoteCounterPage:
                 ).props("unelevated color=negative")
 
         with (
+            ui.dialog() as self.remove_previous_ballot_dialog,
+            ui.card().classes("w-96 max-w-full p-5"),
+        ):
+            ui.label("Remove previous ballot?").classes("text-lg font-semibold")
+            self.remove_previous_ballot_prompt = ui.label().classes(
+                "text-slate-700"
+            )
+            with ui.row().classes("w-full justify-end gap-2"):
+                ui.button(
+                    "Cancel", on_click=self.remove_previous_ballot_dialog.close
+                ).props("flat")
+                ui.button(
+                    "Remove ballot",
+                    on_click=self._confirm_remove_previous_ballot,
+                ).props("unelevated color=negative")
+
+        with (
             ui.dialog() as self.finish_dialog,
             ui.card().classes("w-96 max-w-full p-5"),
         ):
@@ -547,9 +621,7 @@ class VoteCounterPage:
         if dialog:
             dialog.close()
         self.candidates = candidates
-        self.session = VoteSession(
-            candidates, self.max_votes_per_ballot
-        )
+        self.session = VoteSession(candidates, self.max_votes_per_ballot)
         self.partial_warning.set_visibility(False)
         self.selected_candidate = None
         self.selected_candidates = []
@@ -652,9 +724,7 @@ class VoteCounterPage:
         except (OSError, UnicodeError, ValueError) as error:
             self.status_label.set_text(f"Could not load {path.name}: {error}")
             return
-        self.session = VoteSession(
-            self.candidates, self.max_votes_per_ballot
-        )
+        self.session = VoteSession(self.candidates, self.max_votes_per_ballot)
 
     def _update_matches(self, event: events.ValueChangeEventArguments) -> None:
         query = (event.value or "").strip().casefold()
@@ -745,7 +815,9 @@ class VoteCounterPage:
                     ui.label(candidate).classes("font-medium")
                     ui.button(
                         icon="close",
-                        on_click=lambda i=index: self._remove_selected_candidate(i),
+                        on_click=lambda i=index: (
+                            self._remove_selected_candidate(i)
+                        ),
                     ).props("flat round dense").tooltip("Remove candidate")
             if self.selected_candidate:
                 with ui.row().classes(
@@ -762,8 +834,8 @@ class VoteCounterPage:
 
         self.confirmation.clear()
         with self.confirmation:
-            total_selected = (
-                len(self.session.current_ballot) + len(self.selected_candidates)
+            total_selected = len(self.session.current_ballot) + len(
+                self.selected_candidates
             )
             if total_selected >= self.max_votes_per_ballot:
                 ui.label(
@@ -831,7 +903,9 @@ class VoteCounterPage:
             raise ValueError("Ballot outcome must be white or invalid.")
         if self.selected_candidates or self.selected_candidate:
             self.pending_ballot_outcome = outcome
-            count = len(self.selected_candidates) + bool(self.selected_candidate)
+            count = len(self.selected_candidates) + bool(
+                self.selected_candidate
+            )
             self.ballot_outcome_prompt.set_text(
                 f"Marking this ballot {outcome} will discard "
                 f"{count} selected candidate "
@@ -861,7 +935,9 @@ class VoteCounterPage:
         self._render_tally()
         message = f"Recorded a {outcome} ballot."
         if discarded_selections:
-            message += f" Discarded {discarded_selections} unapproved selections."
+            message += (
+                f" Discarded {discarded_selections} unapproved selections."
+            )
         self.status_label.set_text(message)
 
     def _cancel_selection(self) -> None:
@@ -901,6 +977,7 @@ class VoteCounterPage:
             f"{len(self.selected_candidates) + len(self.session.current_ballot)} / "
             f"{self.max_votes_per_ballot} votes"
         )
+        self._render_previous_ballot()
         self.tally.clear()
         with self.tally:
             if not self.session.counts:
@@ -922,6 +999,48 @@ class VoteCounterPage:
                         "min-w-10 rounded-full bg-blue-50 px-3 py-1 text-center "
                         "font-semibold text-blue-700"
                     )
+
+    def _render_previous_ballot(self) -> None:
+        previous_ballot = self.session.previous_ballot
+        self.previous_ballot_preview.clear()
+        with self.previous_ballot_preview:
+            if previous_ballot is None:
+                ui.label("No approved ballot yet.").classes(
+                    "text-sm text-slate-500"
+                )
+            else:
+                for candidate in previous_ballot:
+                    with ui.row().classes(
+                        "w-full items-center rounded-lg bg-white px-3 py-2"
+                    ):
+                        ui.icon("check").classes("text-green-700")
+                        ui.label(candidate).classes("font-medium")
+        self.remove_previous_ballot_button.set_visibility(
+            previous_ballot is not None
+        )
+
+    def _ask_remove_previous_ballot(self) -> None:
+        previous_ballot = self.session.previous_ballot
+        if previous_ballot is None:
+            return
+        vote_count = len(previous_ballot)
+        self.remove_previous_ballot_prompt.set_text(
+            f"Remove this ballot and subtract its {vote_count} "
+            f"approved {'vote' if vote_count == 1 else 'votes'} from the tally?"
+        )
+        self.remove_previous_ballot_dialog.open()
+
+    def _confirm_remove_previous_ballot(self) -> None:
+        self.remove_previous_ballot_dialog.close()
+        removed_candidates = self.session.remove_previous_ballot()
+        if removed_candidates is None:
+            return
+        self._render_tally()
+        vote_count = len(removed_candidates)
+        self.status_label.set_text(
+            f"Removed previous ballot with {vote_count} "
+            f"{'vote' if vote_count == 1 else 'votes'}."
+        )
 
     def _ask_delete_last(self) -> None:
         entry = self.session.last_entry
@@ -950,7 +1069,9 @@ class VoteCounterPage:
         if kind:
             self._render_tally()
             if kind == "vote":
-                self.status_label.set_text(f"Last vote for {value} was deleted.")
+                self.status_label.set_text(
+                    f"Last vote for {value} was deleted."
+                )
             else:
                 self.status_label.set_text(f"Last {value} ballot was deleted.")
 

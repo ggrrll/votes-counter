@@ -149,6 +149,33 @@ def test_approving_ballot_records_all_selected_candidates() -> None:
     assert session.ballot_count == 1
 
 
+def test_removing_previous_ballot_removes_all_its_votes() -> None:
+    session = VoteSession(["Alex", "Jordan"])
+    session.approve_ballot(["Alex", "Jordan"])
+    session.start_next_ballot()
+
+    assert session.previous_ballot == ["Alex", "Jordan"]
+    assert session.remove_previous_ballot() == ["Alex", "Jordan"]
+    assert session.counts == {"Alex": 0, "Jordan": 0}
+    assert session.ballot_count == 0
+    assert session.last_entry is None
+    assert session.previous_ballot is None
+
+
+def test_removing_previous_ballot_preserves_later_outcome() -> None:
+    session = VoteSession(["Alex"])
+    session.approve_ballot(["Alex"])
+    session.start_next_ballot()
+    session.record_ballot_outcome("white")
+
+    assert session.previous_ballot == ["Alex"]
+    assert session.remove_previous_ballot() == ["Alex"]
+    assert session.counts == {"Alex": 0}
+    assert session.white_ballots == 1
+    assert session.ballot_count == 1
+    assert session.last_entry == ("white", "white")
+
+
 def test_rejects_oversized_ballot_without_recording_partial_votes() -> None:
     session = VoteSession(["Alex", "Jordan"], max_votes_per_ballot=1)
 
